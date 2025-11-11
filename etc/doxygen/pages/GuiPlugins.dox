@@ -1,0 +1,10 @@
+/**
+
+\page component_tutorials-GuiPlugins  component_tutorials Gui Plugins
+
+This is a list of Gui Plugins available in component_tutorials
+
+\subpage component_tutorials-GuiPlugins-WidgetName The page for WidgetName is defined in the WidgetNameWidgetController header file
+
+
+*/

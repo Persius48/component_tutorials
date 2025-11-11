@@ -1,0 +1,62 @@
+// {
+//     "version": "0.2.0",
+//     "configurations": [
+//     {
+//         "name": "Attach to running process",
+//         "type": "cppdbg",
+//         "request": "attach",
+//         "MIMode": "gdb",
+//         "program": "${command:cmake.launchTargetPath}",   // ← path to selected target
+//         "processId": "${command:pickProcess}",
+//         "setupCommands": [
+//           { "text": "-enable-pretty-printing" },
+//           { "text": "set breakpoint pending on" },
+//           { "text": "set stop-on-solib-events 1" }
+//         ]
+//     }
+          
+//     ]
+//   }
+
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Launch: my binary",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${command:cmake.launchTargetPath}",
+
+      "args": ["--ComponentName=HandEyeFromJson"],
+      "cwd": "${command:cmake.getLaunchTargetDirectory}",                      // where it should run
+      "environment": [
+        { "name": "LD_LIBRARY_PATH", "value": "/path/to/libs:${env:LD_LIBRARY_PATH}" }
+      ],
+      "externalConsole": false,
+      "stopAtEntry": false,
+      "MIMode": "gdb",
+      "miDebuggerPath": "/usr/bin/gdb",
+      "setupCommands": [
+        { "text": "-enable-pretty-printing" },
+        { "text": "set breakpoint pending on" }
+      ]
+    },
+
+    // keep your existing attach config if you still need it
+    {
+      "name": "Attach to running process",
+      "type": "cppdbg",
+      "request": "attach",
+      "MIMode": "gdb",
+      "program": "${command:cmake.launchTargetPath}",
+      "processId": "${command:pickProcess}",
+      "setupCommands": [
+        { "text": "-enable-pretty-printing" },
+        { "text": "set breakpoint pending on" },
+        { "text": "set stop-on-solib-events 1" }
+      ]
+    }
+  ]
+}
+
+  

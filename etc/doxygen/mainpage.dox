@@ -1,0 +1,15 @@
+/**
+  \mainpage
+
+  component_tutorials provides
+
+  \li \subpage component_tutorials-Overview "component_tutorials Overview"
+  \li \subpage component_tutorials-Tutorials "component_tutorials Tutorials"
+  \li \subpage component_tutorials-HowTos "component_tutorials Howtos"
+  \li \subpage component_tutorials-FAQ "component_tutorials FAQ"
+  \li \subpage component_tutorials-Components "component_tutorials Components"
+  \li \subpage component_tutorials-GuiPlugins "component_tutorials Gui Plugins"
+  \li \subpage component_tutorials-About "component_tutorials About"
+  \li \subpage component_tutorials-License "component_tutorials License"
+
+*/

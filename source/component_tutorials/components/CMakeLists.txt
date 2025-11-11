@@ -1,0 +1,8 @@
+
+add_subdirectory(hello_world)
+add_subdirectory(random_number_server)
+add_subdirectory(random_number_client)
+
+add_subdirectory(hand_eye_from_json)
+add_subdirectory(hand_eye_data_collector)
+add_subdirectory(dummy_localizer)
