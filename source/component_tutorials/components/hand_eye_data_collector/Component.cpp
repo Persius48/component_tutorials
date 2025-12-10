@@ -119,6 +119,15 @@ namespace component_tutorials::components::hand_eye_data_collector
                            "gate.MaxTrans", 
                     "Translation gating threshold (same units as your poses, e.g., mm or m).");
 
+        defs->optional(rot_factor,
+                           "outlier.RotFactor", 
+                    " Factor to find outlier based on median .");
+
+        defs->optional(trans_factor,
+                           "outlier.TransFactor", 
+                    " Factor to find outlier based on median .");
+
+
         return defs;
     }
 
@@ -253,11 +262,12 @@ namespace component_tutorials::components::hand_eye_data_collector
 
                 // Eigen::Matrix4f diff = ArmarkerInCalibration - ArmarkerInCalibrationDirect;
 
-                onLocalizationResult(ArmarkerInCalibrationDirect);
+                // onLocalizationResult(ArmarkerInCalibrationDirect);
 
                 {
                     std::lock_guard<std::mutex> lk(mtx_);
                     markerTsLatestUs_ = ts_us;
+                    markerInCameraLatest_ = ArmarkerInCalibrationDirect;
                 }
 
                 // --- Debugging only ---
@@ -275,11 +285,11 @@ namespace component_tutorials::components::hand_eye_data_collector
     }
 
 
-    void Component::onLocalizationResult(const Eigen::Matrix4f& markerPoseInCamera)
-    {
-        std::lock_guard<std::mutex> lk(mtx_);
-        markerInCameraLatest_ = markerPoseInCamera; // T_C->M
-    }
+    // void Component::onLocalizationResult(const Eigen::Matrix4f& markerPoseInCamera)
+    // {
+    //     std::lock_guard<std::mutex> lk(mtx_);
+    //     markerInCameraLatest_ = markerPoseInCamera; // T_C->M
+    // }
 
 
     void Component::addSample() 
@@ -308,7 +318,6 @@ namespace component_tutorials::components::hand_eye_data_collector
                 break;
             }
 
-            // We require both: latest T_C->M and current T_B->N from robot
             std::optional<Eigen::Matrix4f> marker_in_camera;
             std::optional<int64_t>         marker_ts_us;
             {
@@ -335,7 +344,7 @@ namespace component_tutorials::components::hand_eye_data_collector
             // Refresh robot clone to get up-to-date kinematics
             RobotState::synchronizeLocalClone(robot);
 
-            // Compute B = T_B->N from current robot state
+            // Compute current robot state
             Eigen::Matrix4f neck_in_base;
             try
             {
@@ -484,8 +493,16 @@ namespace component_tutorials::components::hand_eye_data_collector
         if (tab_.btnSave.wasClicked()) saveJson();
         if (tab_.btnClear.wasClicked()) clearSamples();
         if (tab_.btnCompute.wasClicked()) {
-            load_json();
+            load_json(outputJsonPath);
+            // load_json(outputJsonPath1);
+            // load_json(outputJsonPath2);
+            // load_json(outputJsonPath3);
+            remove_small_motion_pairs(/*min_rot_deg=*/1.0, /*min_trans_mm=*/10.0);
             solve_AX_equals_XB();
+            // refine_x_nonlin(/*max_iters=*/20, /*rot_w=*/1.0, /*trans_w=*/0.001);
+            reject_outliers_by_residual(rot_factor, trans_factor);
+            solve_AX_equals_XB();
+
             save_result();
         }
 
@@ -708,7 +725,7 @@ namespace component_tutorials::components::hand_eye_data_collector
         t = T.block<3,1>(0,3);
     }
 
-    Eigen::Vector3d Component::rot_log(const Eigen::Matrix3d& R)
+    Eigen::Vector3d Component::so3_log(const Eigen::Matrix3d& R)
     {
         // Rotation matrix logarithm -> rotation vector (axis * angle)
         double cos_theta = (R.trace() - 1.0) * 0.5;
@@ -762,18 +779,18 @@ namespace component_tutorials::components::hand_eye_data_collector
     }
 
     // ---------- JSON loader ----------
-    void Component::load_json()
+    void Component::load_json(const std::string& json_path)
     {
         std::lock_guard<std::mutex> lk(mtx_);
 
-        std::ifstream ifs(outputJsonPath);
+        std::ifstream ifs(json_path);
         if (!ifs) {
-            throw std::runtime_error("Cannot open JSON input: " + outputJsonPath);
+            throw std::runtime_error("Cannot open JSON input: " + json_path);
         }
         nlohmann::json j; ifs >> j;
 
-        A_list_.clear();
-        B_list_.clear();
+        // A_list_.clear();
+        // B_list_.clear();
 
         // Accept two common layouts:
         // (1) { "calibration_data": { "samples": [ { "A_matrix": [[...]], "B_matrix": [[...]] }, ... ] } }
@@ -794,15 +811,25 @@ namespace component_tutorials::components::hand_eye_data_collector
                 B_abs.push_back(B);
             }
 
-            // compute relatives
-            A_list_.clear();
-            B_list_.clear();
+            // // compute relatives
+            // A_list_.clear();
+            // B_list_.clear();
             for (size_t i = 1; i < A_abs.size(); ++i) {
                 Eigen::Matrix4d A_rel = A_abs[i] * A_abs[i-1].inverse();
                 Eigen::Matrix4d B_rel = B_abs[i].inverse() * B_abs[i-1];
                 A_list_.push_back(A_rel);
                 B_list_.push_back(B_rel);
             }
+
+            // for (size_t i=0; i<A_list_.size(); ++i) {
+            //     double a_rot_deg = so3_log(A_list_[i].block<3,3>(0,0)).norm() * 180.0/M_PI;
+            //     double b_rot_deg = so3_log(B_list_[i].block<3,3>(0,0)).norm() * 180.0/M_PI;
+            //     double a_t_mm = A_list_[i].block<3,1>(0,3).norm();
+            //     double b_t_mm = B_list_[i].block<3,1>(0,3).norm();
+                // ARMARX_INFO << "rel["<<i<<"] A: rot="<<a_rot_deg<<" deg, |t|="<<a_t_mm<<" mm  "
+                            // << "B: rot="<<b_rot_deg<<" deg, |t|="<<b_t_mm<<" mm";
+            // }
+
         }
         else {
             throw std::runtime_error("Unsupported JSON layout for hand-eye data");
@@ -811,6 +838,59 @@ namespace component_tutorials::components::hand_eye_data_collector
         if (A_list_.size() < 2)
             throw std::runtime_error("Not enough sample for relative motion pairs (need >= 2)");
     }
+
+
+    void Component::remove_small_motion_pairs(double min_rot_deg,
+                                          double min_trans_mm)
+    {
+        using std::vector;
+        const size_t N = A_list_.size();
+
+        vector<Eigen::Matrix4d> A_new, B_new;
+        A_new.reserve(N);
+        B_new.reserve(N);
+
+        size_t removed = 0;
+
+        for (size_t i = 0; i < N; ++i) {
+            const auto &A = A_list_[i];
+            const auto &B = B_list_[i];
+
+            // rotation angles (deg)
+            Eigen::AngleAxisd aaA(A.topLeftCorner<3,3>());
+            Eigen::AngleAxisd aaB(B.topLeftCorner<3,3>());
+            double rotA_deg = std::abs(aaA.angle()) * 180.0 / M_PI;
+            double rotB_deg = std::abs(aaB.angle()) * 180.0 / M_PI;
+
+            // translation magnitudes (mm)
+            double tA_mm = A.topRightCorner<3,1>().norm();
+            double tB_mm = B.topRightCorner<3,1>().norm();
+
+            bool small_rot  = (rotA_deg < min_rot_deg) && (rotB_deg < min_rot_deg);
+            bool small_trans= (tA_mm   < min_trans_mm) && (tB_mm   < min_trans_mm);
+
+            // if BOTH rotation and translation are tiny in A and in B → skip
+            if (small_rot && small_trans) {
+                ARMARX_INFO << "[hand-eye] dropping pair " << i
+                            << " due to too small motion: "
+                            << "rotA=" << rotA_deg << " deg, tA=" << tA_mm
+                            << " mm; rotB=" << rotB_deg << " deg, tB=" << tB_mm << " mm";
+                ++removed;
+                continue;
+            }
+
+            A_new.push_back(A);
+            B_new.push_back(B);
+        }
+
+        A_list_.swap(A_new);
+        B_list_.swap(B_new);
+
+        ARMARX_INFO << "[hand-eye] removed " << removed
+                    << " pairs with too-small motion; "
+                    << A_list_.size() << " pairs remain";
+    }
+
 
     // ---------- Solver: AX = XB ----------
     void Component::solve_AX_equals_XB()
@@ -828,8 +908,8 @@ namespace component_tutorials::components::hand_eye_data_collector
             Eigen::Matrix3d R_a, R_b; Eigen::Vector3d t_a, t_b;
             decompose(A_list_[i], R_a, t_a);
             decompose(B_list_[i], R_b, t_b);
-            alpha.push_back(rot_log(R_a));
-            beta.push_back(rot_log(R_b));
+            alpha.push_back(so3_log(R_a));
+            beta.push_back(so3_log(R_b));
         }
 
         // Build cross-covariance M = sum alpha_i * beta_i^T
@@ -873,55 +953,417 @@ namespace component_tutorials::components::hand_eye_data_collector
         X_.block<3,3>(0,0) = R;
         X_.block<3,1>(0,3) = t;
 
-        // // 4) Residual check: AX ≈ XB
-        // double rot_rms = 0.0, trans_rms = 0.0;
-
-        // for (size_t i = 0; i < A_list_.size(); ++i) {
-        //     Eigen::Matrix4d AX = A_list_[i] * X_;
-        //     Eigen::Matrix4d XB = X_ * B_list_[i];
-
-        //     // rotation error
-        //     Eigen::Matrix3d R_err = AX.block<3,3>(0,0).transpose() * XB.block<3,3>(0,0);
-        //     double angle = std::acos(std::clamp(0.5*(R_err.trace()-1), -1.0, 1.0)); // radians
-        //     rot_rms += angle*angle;
-
-        //     // translation error
-        //     Eigen::Vector3d t_err = AX.block<3,1>(0,3) - XB.block<3,1>(0,3);
-        //     trans_rms += t_err.squaredNorm();
-        // }
-
-        // rot_rms   = std::sqrt(rot_rms / A_list_.size()) * 180.0 / M_PI; // degrees
-        // trans_rms = std::sqrt(trans_rms / A_list_.size()); // in your units (m or mm)
-
-        // ARMARX_INFO << "Residual rotation RMS: " << rot_rms << " deg\n";
-        // ARMARX_INFO << "Residual translation RMS: " << trans_rms << " [unit]\n";
-
+        // 4) loggin the residual
         struct Item { int i; double ang_deg; double terr_mm; };
         std::vector<Item> items;
+        items.reserve(A_list_.size());
+
         for (size_t i = 0; i < A_list_.size(); ++i) {
-            Eigen::Matrix4d AX = A_list_[i] * X_;
-            Eigen::Matrix4d XB = X_ * B_list_[i];
+            // SE(3) residual
+            Eigen::Matrix<double,6,1> r = residual_se3(A_list_[i], B_list_[i], X_);
 
-            Eigen::Matrix3d R_err = AX.block<3,3>(0,0).transpose() * XB.block<3,3>(0,0);
-            double c = 0.5 * (R_err.trace() - 1.0);
-            c = std::min(1.0, std::max(-1.0, c));
-            double ang_deg = std::acos(c) * 180.0 / M_PI;
+            // rotation part = axis-angle vector [rad], its norm is the angle
+            double ang_deg = r.head<3>().norm() * 180.0 / M_PI;
 
-            Eigen::Vector3d t_err = AX.block<3,1>(0,3) - XB.block<3,1>(0,3);
-            double terr_mm = t_err.norm(); // your data are mm
+            // translation part 
+            double terr_mm = r.tail<3>().norm();
 
-            items.push_back({(int)i, ang_deg, terr_mm});
+            items.push_back({static_cast<int>(i), ang_deg, terr_mm});
         }
+
         // sort by translation error descending
-        std::sort(items.begin(), items.end(), [](auto& a, auto& b){ return a.terr_mm > b.terr_mm; });
+        std::sort(items.begin(), items.end(),
+                  [](const Item& a, const Item& b){ return a.terr_mm > b.terr_mm; });
 
         ARMARX_INFO << "Top residuals (idx : rot[deg] / trans[mm])";
-        for (auto& it : items) {
+        for (const auto& it : items) {
             ARMARX_INFO << it.i << " : " << it.ang_deg << " / " << it.terr_mm;
         }
 
 
     }
+
+
+
+    void Component::reject_outliers_by_residual(double k_rot, double k_trans)
+    {
+        using Vec6 = Eigen::Matrix<double,6,1>;
+    
+        const size_t N = A_list_.size();
+        if (N == 0) {
+            ARMARX_WARNING << "[hand-eye] no data for outlier rejection";
+            return;
+        }
+    
+        struct ResidualEntry {
+            size_t idx;
+            double res_rot_deg;
+            double res_trans_mm;
+            double A_rot_deg;
+            double A_trans_mm;
+            double B_rot_deg;
+            double B_trans_mm;
+        };
+    
+        std::vector<ResidualEntry> entries;
+        entries.reserve(N);
+    
+        std::vector<double> rot_vals, trans_vals;
+        rot_vals.reserve(N);
+        trans_vals.reserve(N);
+    
+        // ============================================================
+        // 1) Compute residuals
+        // ============================================================
+        for (size_t i = 0; i < N; ++i) {
+        
+            const auto &A = A_list_[i];
+            const auto &B = B_list_[i];
+    
+            Vec6 r = residual_se3(A, B, X_);
+    
+            double res_rot_deg  = r.head<3>().norm() * 180.0/M_PI;
+            double res_trans_mm = r.tail<3>().norm();
+    
+            double A_rot_deg    = so3_log(A.block<3,3>(0,0)).norm() * 180.0/M_PI;
+            double B_rot_deg    = so3_log(B.block<3,3>(0,0)).norm() * 180.0/M_PI;
+            double A_trans_mm   = A.block<3,1>(0,3).norm();
+            double B_trans_mm   = B.block<3,1>(0,3).norm();
+    
+            entries.push_back({i, res_rot_deg, res_trans_mm, 
+                                  A_rot_deg, A_trans_mm, B_rot_deg, B_trans_mm});
+    
+            rot_vals.push_back(res_rot_deg);
+            trans_vals.push_back(res_trans_mm);
+        }
+    
+        // ============================================================
+        // 2) Compute MEDIAN and MAD (robust statistic)
+        // ============================================================
+        auto compute_mad = [&](const std::vector<double>& vals)
+        {
+            if (vals.empty()) return 0.0;
+    
+            double med = median(vals);
+            std::vector<double> devs(vals.size());
+            for (size_t i = 0; i < vals.size(); ++i)
+                devs[i] = std::abs(vals[i] - med);
+            
+            return median(devs);   // MAD
+        };
+    
+        double med_rot     = median(rot_vals);
+        double med_trans   = median(trans_vals);
+        double mad_rot     = compute_mad(rot_vals);
+        double mad_trans   = compute_mad(trans_vals);
+    
+        ARMARX_INFO << " residual median:  rot=" << med_rot
+                    << " deg, trans=" << med_trans << " mm";
+        ARMARX_INFO << " residual MAD:     rot=" << mad_rot
+                    << " deg, trans=" << mad_trans << " mm";
+    
+        // ============================================================
+        // 3) Define thresholds with MAD (robust rule)
+        //
+        //    point is OUTLIER if:
+        //       |x - median| > k * MAD
+        //
+        // ============================================================
+        double rot_thresh   = k_rot   * mad_rot;
+        double trans_thresh = k_trans * mad_trans;
+    
+        ARMARX_INFO << " outlier thresholds:  |rot - med| <= "
+                    << rot_thresh << " deg,   |trans - med| <= "
+                    << trans_thresh << " mm";
+    
+        // ============================================================
+        // 4) Classify inliers / outliers
+        // ============================================================
+        std::vector<size_t> inlier_indices;
+        std::vector<size_t> outlier_indices;
+    
+        for (const auto &e : entries) {
+        
+            bool bad_rot   = std::abs(e.res_rot_deg   - med_rot)   > rot_thresh;
+            bool bad_trans = std::abs(e.res_trans_mm  - med_trans) > trans_thresh;
+    
+            if (bad_rot || bad_trans)
+                outlier_indices.push_back(e.idx);
+            else
+                inlier_indices.push_back(e.idx);
+        }
+    
+        ARMARX_INFO << "[hand-eye] inliers = " << inlier_indices.size()
+                    << ", outliers = " << outlier_indices.size();
+    
+        // ============================================================
+        // 5) Debugging logs
+        // ============================================================
+        std::sort(entries.begin(), entries.end(),
+                  [](const ResidualEntry &a, const ResidualEntry &b) {
+                      return a.res_trans_mm > b.res_trans_mm;
+                  });
+    
+        ARMARX_INFO << "[hand-eye] Top residuals (idx : rot / trans)";
+        for (const auto &e : entries) {
+            ARMARX_INFO
+                << e.idx
+                << "  A: rot=" << e.A_rot_deg << " deg, |t|=" << e.A_trans_mm << " mm"
+                << "  B: rot=" << e.B_rot_deg << " deg, |t|=" << e.B_trans_mm << " mm"
+                << "  res: rot=" << e.res_rot_deg << " deg, trans=" << e.res_trans_mm << " mm";
+        }
+    
+        // ============================================================
+        // 6) Rebuild A/B lists with only inliers
+        // ============================================================
+        if (inlier_indices.size() == N) {
+            ARMARX_INFO << "[hand-eye] no outliers removed";
+            return;
+        }
+        if (inlier_indices.size() < 3) {
+            ARMARX_WARNING << "[hand-eye] too few inliers after rejection; aborting";
+            return;
+        }
+    
+        std::vector<Eigen::Matrix4d> A_new, B_new;
+        A_new.reserve(inlier_indices.size());
+        B_new.reserve(inlier_indices.size());
+    
+        for (size_t idx : inlier_indices) {
+            A_new.push_back(A_list_[idx]);
+            B_new.push_back(B_list_[idx]);
+        }
+    
+        A_list_.swap(A_new);
+        B_list_.swap(B_new);
+    
+        ARMARX_INFO << "[hand-eye] after MAD-based rejection: "
+                    << A_list_.size() << " pairs remain";
+    }
+
+
+
+    // void Component::reject_outliers_by_residual(double rot_factor, double trans_factor)
+    // {
+    //     using Vec6 = Eigen::Matrix<double,6,1>;
+
+    //     const size_t N = A_list_.size();
+    //     if (N == 0) {
+    //         ARMARX_WARNING << "[hand-eye] no data for outlier rejection";
+    //         return;
+    //     }
+
+    //     struct ResidualEntry {
+    //         size_t idx;
+    //         // residual (what optimizer sees)
+    //         double res_rot_deg;
+    //         double res_trans_mm;
+    //         // relative motions A, B
+    //         double A_rot_deg;
+    //         double A_trans_mm;
+    //         double B_rot_deg;
+    //         double B_trans_mm;
+    //     };
+
+    //     std::vector<ResidualEntry> entries;
+    //     entries.reserve(N);
+
+    //     std::vector<double> rot_vals, trans_vals;
+    //     rot_vals.reserve(N);
+    //     trans_vals.reserve(N);
+
+    //     // 1) compute per-pair residuals
+    //     for (size_t i = 0; i < N; ++i) {
+    //         const auto &A = A_list_[i];
+    //         const auto &B = B_list_[i];
+
+    //         Vec6 r = residual_se3(A, B, X_);  // [ω; v], ω in rad, v in mm
+    //         double res_rot_deg   = r.head<3>().norm() * 180.0 / M_PI;
+    //         double res_trans_mm  = r.tail<3>().norm();
+
+    //         double A_rot_deg = so3_log(A_list_[i].block<3,3>(0,0)).norm() * 180.0/M_PI;
+    //         double B_rot_deg = so3_log(B_list_[i].block<3,3>(0,0)).norm() * 180.0/M_PI;
+    //         double A_trans_mm = A_list_[i].block<3,1>(0,3).norm();
+    //         double B_trans_mm = B_list_[i].block<3,1>(0,3).norm();
+            
+
+    //         entries.push_back({i, res_rot_deg, res_trans_mm, A_rot_deg, A_trans_mm,
+    //                                                                         B_rot_deg, B_trans_mm});
+    //         rot_vals.push_back(res_rot_deg);
+    //         trans_vals.push_back(res_trans_mm);
+    //     }
+
+    //     // 2) robust stats
+    //     double med_rot   = median(rot_vals);
+    //     double med_trans = median(trans_vals);
+
+    //     ARMARX_INFO << " residual median: rot=" << med_rot
+    //                 << " deg, trans=" << med_trans << " mm";
+
+    //     double rot_thresh   = rot_factor   * med_rot;
+    //     double trans_thresh = trans_factor * med_trans;
+
+    //     ARMARX_INFO << " outlier thresholds: rot<="
+    //                 << rot_thresh << " deg, trans<=" << trans_thresh << " mm";
+
+    //     // 3) classify inliers / outliers
+    //     std::vector<size_t> inlier_indices;
+    //     std::vector<size_t> outlier_indices;
+
+    //     for (const auto &e : entries) {
+    //         bool bad_rot   = e.res_rot_deg   > rot_thresh;
+    //         bool bad_trans = e.res_trans_mm  > trans_thresh;
+
+    //         if (bad_rot || bad_trans) {
+    //             outlier_indices.push_back(e.idx);
+    //         } else {
+    //             inlier_indices.push_back(e.idx);
+    //         }
+    //     }
+
+    //     ARMARX_INFO << "[hand-eye] inliers: " << inlier_indices.size()
+    //                 << ", outliers: " << outlier_indices.size();
+
+    //     // 4) (optional) log top residuals for debugging
+    //     std::sort(entries.begin(), entries.end(),
+    //               [](const ResidualEntry &a, const ResidualEntry &b) {
+    //                   return a.res_trans_mm > b.res_trans_mm;  // sort by translation desc
+    //               });
+
+    //     ARMARX_INFO << "[hand-eye] Top residuals (idx : rot[deg] / trans[mm])";
+    //     for (const auto &e : entries) {
+    //         ARMARX_INFO
+    //             << e.idx
+    //             << "  A: rot=" << e.A_rot_deg << " deg, |t|=" << e.A_trans_mm << " mm"
+    //             << "  B: rot=" << e.B_rot_deg << " deg, |t|=" << e.B_trans_mm << " mm"
+    //             << "  res: rot=" << e.res_rot_deg << " deg, trans=" << e.res_trans_mm << " mm";
+    //     }
+
+    //     // 5) rebuild A_list_ / B_list_ using only inliers
+    //     if (inlier_indices.size() == N) {
+    //         ARMARX_INFO << "[hand-eye] no outliers removed";
+    //         return;
+    //     }
+    //     if (inlier_indices.size() < 3) {
+    //         ARMARX_WARNING << "[hand-eye] too few inliers after rejection; aborting";
+    //         return;
+    //     }
+
+    //     std::vector<Eigen::Matrix4d> A_new, B_new;
+    //     A_new.reserve(inlier_indices.size());
+    //     B_new.reserve(inlier_indices.size());
+
+    //     for (size_t idx : inlier_indices) {
+    //         A_new.push_back(A_list_[idx]);
+    //         B_new.push_back(B_list_[idx]);
+    //     }
+
+    //     A_list_.swap(A_new);
+    //     B_list_.swap(B_new);
+
+    //     ARMARX_INFO << "[hand-eye] after outlier rejection: "
+    //                 << A_list_.size() << " pairs remain";
+    // }
+
+
+
+    void Component::refine_x_nonlin(int max_iters, double rot_w, double trans_w)
+    {
+        Eigen::Matrix<double,6,6> W = Eigen::Matrix<double,6,6>::Identity();
+        W.topLeftCorner<3,3>() *= rot_w;
+        W.bottomRightCorner<3,3>() *= trans_w;
+
+        double prev_cost = std::numeric_limits<double>::infinity();
+
+        for (int it = 0; it < max_iters; ++it) {
+            Eigen::Matrix<double,6,6> H = Eigen::Matrix<double,6,6>::Zero();
+            Eigen::Matrix<double,6,1> g = Eigen::Matrix<double,6,1>::Zero();
+            double cost = 0.0;
+            int downweighted = 0;
+
+            for (size_t i = 0; i < A_list_.size(); ++i) {
+                const auto& A = A_list_[i];
+                const auto& B = B_list_[i];
+                Eigen::Matrix<double,6,1> r = residual_se3(A,B,X_);
+
+                Eigen::Matrix<double,6,1> Wr = W * r;
+                double nr = Wr.norm();
+
+                // Huber weight
+                const double huber_delta = 1.0;
+                double w = (nr <= huber_delta) ? 1.0 : (huber_delta / nr);
+                if (w < 1.0) ++downweighted;
+
+                Eigen::Matrix<double,6,6> Ji = numeric_jacobian(A,B,X_, r);
+                Eigen::Matrix<double,6,6> Jw = W * Ji;
+
+                H += w * (Jw.transpose() * Jw);
+                g += w * (Jw.transpose() * (W * r));
+                cost += w * (Wr.squaredNorm());
+            }
+
+            // Solve step
+            Eigen::JacobiSVD<Eigen::Matrix<double,6,6>> svd(H, Eigen::ComputeFullU | Eigen::ComputeFullV);
+            const auto& svals = svd.singularValues();
+            double cond = (svals.minCoeff() > 0) ? (svals.maxCoeff()/svals.minCoeff()) : std::numeric_limits<double>::infinity();
+
+            Eigen::Matrix<double,6,1> xi = - svd.solve(g);
+
+            // Log pre-update stats
+            auto stats_before = residual_stats_once(A_list_, B_list_, X_);
+            const double angle_deg = xi.head<3>().norm() * 180.0/M_PI;
+            const double trans_step = xi.tail<3>().norm();
+            const double delta_cost = prev_cost - cost;
+
+            ARMARX_INFO << "[hand-eye refine] it=" << it
+                        << " cost=" << cost
+                        << " dcost=" << delta_cost
+                        << " step(rot_deg=" << angle_deg
+                        << ", trans=" << trans_step << " mm)"
+                        << " res(mean_rot=" << stats_before.rot_mean_deg
+                        << " deg, max_rot=" << stats_before.rot_max_deg
+                        << " deg, mean_t=" << stats_before.trans_mean
+                        << " mm, max_t=" << stats_before.trans_max
+                        << " mm)"
+                        << " downweighted=" << downweighted << "/" << A_list_.size()
+                        << " cond(H)=" << cond;
+
+            // Retract on SE(3)
+            Eigen::Matrix4d dX = se3_exp(xi);
+            X_ = dX * X_;
+
+            prev_cost = cost;
+
+            if (xi.norm() < 1e-9) {
+                ARMARX_INFO << "[hand-eye refine] converged: small step (||xi||=" << xi.norm() << ")";
+                break;
+            }
+            if (!std::isfinite(cost) || !std::isfinite(cond)) {
+                ARMARX_WARNING << "[hand-eye refine] non-finite cost/condition; stopping.";
+                break;
+            }
+        }
+
+        // (optional) project rotation back to SO(3) as you already do
+        Eigen::Matrix3d R = X_.topLeftCorner<3,3>();
+        Eigen::JacobiSVD<Eigen::Matrix3d> svdR(R, Eigen::ComputeFullU | Eigen::ComputeFullV);
+        Eigen::Matrix3d Rp = svdR.matrixU() * svdR.matrixV().transpose();
+        if (Rp.determinant() < 0) {
+            Eigen::Matrix3d S = Eigen::Matrix3d::Identity(); S(2,2) = -1;
+            Rp = svdR.matrixU() * S * svdR.matrixV().transpose();
+        }
+        X_.topLeftCorner<3,3>() = Rp;
+
+        // Final summary
+        auto stats_after = residual_stats_once(A_list_, B_list_, X_);
+        ARMARX_INFO << "[hand-eye refine] final residuals: mean_rot=" << stats_after.rot_mean_deg
+                    << " deg, max_rot=" << stats_after.rot_max_deg
+                    << " deg, mean_t=" << stats_after.trans_mean
+                    << " mm, max_t=" << stats_after.trans_max << " mm";
+    }
+
+
+
 
     // ---------- save result JSON ----------
     void Component::save_result() const
@@ -979,6 +1421,27 @@ namespace component_tutorials::components::hand_eye_data_collector
         }
         ofs << out.dump(2) << '\n';
 
+    }
+
+
+    component_tutorials::components::hand_eye_data_collector::Component::res_stats_t Component::residual_stats_once(const std::vector<Eigen::Matrix4d>& A_list,
+                                                                                                                    const std::vector<Eigen::Matrix4d>& B_list,
+                                                                                                                    const Eigen::Matrix4d& X){
+        res_stats_t s;
+        const double rad2deg = 180.0/M_PI;
+        double rsum = 0, tsum = 0;
+        for (size_t i=0; i<A_list.size(); ++i) {
+            Eigen::Matrix<double,6,1> r = residual_se3(A_list[i], B_list[i], X);
+            double r_rot = r.head<3>().norm() * rad2deg;
+            double r_trans = r.tail<3>().norm();
+            rsum += r_rot;  tsum += r_trans;
+            s.rot_max_deg = std::max(s.rot_max_deg, r_rot);
+            s.trans_max   = std::max(s.trans_max,   r_trans);
+        }
+        size_t N = A_list.size();
+        s.rot_mean_deg = (N>0) ? rsum/N : 0;
+        s.trans_mean   = (N>0) ? tsum/N : 0;
+        return s;
     }
 
 
